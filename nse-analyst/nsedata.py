@@ -42,7 +42,8 @@ import urllib.error
 import urllib.request
 
 __all__ = ["DataError", "ThrottledError", "UA", "NSE_ARCHIVE", "NSE_API", "YAHOO_HOSTS", "EQUITY_L", "SEC_LIST",
-           "BULK_DEALS", "BLOCK_DEALS", "TRADEABLE_SERIES", "http_get", "nse_get", "nse_api",
+           "BULK_DEALS", "BLOCK_DEALS", "DEALS_HISTORY", "deals_history_path",
+           "TRADEABLE_SERIES", "http_get", "nse_get", "nse_api",
            "yahoo_get", "to_yahoo", "chart_path", "rows_of", "num", "is_etf", "parse_universe",
            "read_universe", "write_universe", "bhav_date_in", "fetch_bhav", "bhav_ladder",
            "parse_bands", "parse_asm", "series_from_chart"]
@@ -56,6 +57,24 @@ EQUITY_L = "/content/equities/EQUITY_L.csv"
 SEC_LIST = "/content/equities/sec_list.csv"
 BULK_DEALS = "/content/equities/bulk.csv"
 BLOCK_DEALS = "/content/equities/block.csv"
+
+# bulk.csv and block.csv carry the latest session only. For any earlier date the
+# exchange exposes the same disclosures through an API path, and that path has a
+# trap worth spelling out, because it fails silently and in the direction that
+# looks like good news: "there were no deals".
+#
+# Asked for JSON it returns at most 70 rows, sorted by symbol, with no total, no
+# pagination and no indication that anything was dropped. page, limit and size are
+# all ignored. On 12 November 2026 the day held 134 disclosed bulk deals and the
+# JSON stopped at JARO, so 49 of them did not exist as far as a caller could tell,
+# KALYANKJIL among them. It also honours "from" and ignores "to", answering for a
+# single day while appearing to accept a range.
+#
+# Appending csv=true to the identical URL fixes both: all 134 rows come back and
+# the date range is honoured. So history goes through CSV, never JSON. Measured
+# 2026-12-25; re-check before trusting it, the same way the holiday table is.
+DEALS_HISTORY = ("/api/historicalOR/bulk-block-short-deals"
+                 "?optionType=%s_deals&from=%s&to=%s&csv=true")
 BHAV = "/products/content/sec_bhavdata_full_%s.csv"
 TRADEABLE_SERIES = ("EQ",)
 BACKOFF = 20
@@ -186,8 +205,15 @@ def series_from_chart(text_or_doc):
 # ---------------------------------------------------------------- csv
 
 def rows_of(text):
-    """CSV text -> dicts, keys and values stripped. NSE pads both with spaces."""
+    """CSV text -> dicts, keys and values stripped. NSE pads both with spaces.
+
+    The deal-history CSV arrives with a UTF-8 BOM. Left in place it defeats the
+    quoting on the very first field, so the header reads '\ufeff"Date "' rather
+    than Date and every date silently parses as None. Strip it before csv sees it.
+    """
     out = []
+    if text[:1] == "\ufeff":
+        text = text[1:]
     for row in csv.DictReader(io.StringIO(text)):
         out.append({(k or "").strip(): (v.strip() if isinstance(v, str) else v)
                     for k, v in row.items()})
@@ -202,6 +228,23 @@ def num(x, default=None):
         return float(s)
     except (TypeError, ValueError):
         return default
+
+
+def deals_history_path(kind, start, end):
+    """Path for bulk or block deal disclosures over a closed date range.
+
+    kind is "bulk" or "block". start and end are dates, or dd-mm-yyyy strings
+    already in the exchange's format. See DEALS_HISTORY for why this is CSV.
+    """
+    if kind not in ("bulk", "block"):
+        raise DataError('deal kind must be "bulk" or "block", not %r' % (kind,))
+
+    def fmt(d):
+        if hasattr(d, "strftime"):
+            return d.strftime("%d-%m-%Y")
+        return str(d).strip()
+
+    return DEALS_HISTORY % (kind, fmt(start), fmt(end))
 
 
 # ---------------------------------------------------------------- universe

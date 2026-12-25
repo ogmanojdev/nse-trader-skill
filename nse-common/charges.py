@@ -34,7 +34,8 @@ import os
 from decimal import Decimal, ROUND_HALF_UP
 
 __all__ = ["ChargeError", "RATES", "DEFAULT_BROKERAGE", "load_rates", "inr", "indian_group",
-           "leg_cost", "round_trip", "breakeven_move", "net_reward_risk", "explain"]
+           "leg_cost", "round_trip", "day_cost", "residual_stt", "breakeven_move",
+           "net_reward_risk", "explain"]
 
 P = Decimal("0.01")
 
@@ -186,7 +187,11 @@ def leg_cost(side, quantity, price, product="equity_intraday", rates=None, order
     sebi = _pct(r, "sebi", side, turnover)
     ipft = _pct(r, "ipft", side, turnover)
     stt = _pct(r, "stt", side, turnover)
-    stamp = _pct(r, "stamp", side, turnover)
+    # Stamp duty is rounded to the nearest rupee, not the paisa. Confirmed
+    # 2026-12-25 against Zerodha's virtual contract note: on a buy of 53,23,230 at
+    # 702.19 the note carries a flat 112138 where the exact figure is 112137.566211.
+    # It was the last line standing between this model and the broker's own total.
+    stamp = _pct(r, "stamp", side, turnover).quantize(Decimal("1"), ROUND_HALF_UP)
     gst = (brokerage + txn + sebi + ipft) * _d(r.get("gst_pct") or 0, "gst_pct") / Decimal("100")
     dp = _d(r.get("dp_per_sell") or 0, "dp_per_sell") if side == "sell" else Decimal("0")
 
@@ -208,6 +213,66 @@ def round_trip(entry, exit_price, quantity, product="equity_intraday", rates=Non
     a = leg_cost(first, quantity, entry, product, r, entry_orders)
     b = leg_cost(second, quantity, exit_price, product, r, exit_orders)
     return {"entry": a, "exit": b, "total": a["total"] + b["total"]}
+
+
+def residual_stt(quantity, price, rates=None):
+    """STT on shares bought in the session and not sold back before the close.
+
+    An intraday buy pays no STT. A share you still hold at the close is not an
+    intraday trade any more, it is a delivery, and delivery STT is 0.1% on the
+    buy: four times the intraday sell rate, and on the leg that normally pays
+    nothing. A position that failed to square off is therefore more expensive
+    than the round trip it was meant to be, not less.
+
+    Verified 2026-12-25 against Zerodha's virtual contract note via
+    `kite margins charges`, which nets the basket per symbol and charges exactly
+    this on the unmatched quantity. On a real cross of 53,23,230 bought against
+    53,21,168 sold at about 702, the contract note carried 1,447.91578 rupees of
+    buy-side STT, which is 2,062 residual shares at 702.19 times 0.1% to the
+    fifth decimal.
+    """
+    q = _d(quantity, "quantity")
+    if q <= 0:
+        return Decimal("0.00")
+    r = rates or load_rates(None, "equity_delivery")
+    pct = _d((r.get("stt") or {}).get("buy", "0"), "delivery stt")
+    return (q * _d(price, "price") * pct / Decimal(100)).quantize(P, ROUND_HALF_UP)
+
+
+def day_cost(buy_quantity, buy_price, sell_quantity, sell_price,
+             product="equity_intraday", rates=None, buy_orders=1, sell_orders=1,
+             delivery_rates=None):
+    """One symbol, one session, where the two sides need not match.
+
+    round_trip assumes you sold exactly what you bought. A market maker crossing
+    both sides, or anyone whose square-off partly filled, ends the day with a
+    residual, and that residual is charged differently.
+
+    What the broker actually does, measured rather than assumed: every
+    percentage charge lands on the full quantity of its own leg at intraday
+    rates, and STT alone is split. The matched quantity pays intraday STT on the
+    sell. The unmatched long pays delivery STT on the buy. Stamp duty stays at
+    the intraday rate on the whole buy leg, which is the one place the broker
+    does not split, so this does not split it either.
+
+    A residual short is not symmetric and is not modelled: shares sold without
+    delivery go to the exchange's auction, whose cost is a penalty set per
+    settlement and not a rate anyone can compute in advance. The residual is
+    reported so a caller can see it rather than silently ignoring it.
+    """
+    r = rates or load_rates(None, product)
+    buy = leg_cost("BUY", buy_quantity, buy_price, product, r, buy_orders)
+    sell = leg_cost("SELL", sell_quantity, sell_price, product, r, sell_orders)
+    bq = _d(buy_quantity, "buy quantity")
+    sq = _d(sell_quantity, "sell quantity")
+    residual = bq - sq
+    extra = Decimal("0.00")
+    if residual > 0:
+        extra = residual_stt(residual, buy_price, delivery_rates)
+        buy = dict(buy, stt=buy.get("stt", Decimal("0.00")) + extra,
+                   total=buy["total"] + extra)
+    return {"buy": buy, "sell": sell, "residual_qty": int(residual),
+            "residual_stt": extra, "total": buy["total"] + sell["total"]}
 
 
 def breakeven_move(entry, quantity, product="equity_intraday", rates=None, short=False):
