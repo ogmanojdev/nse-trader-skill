@@ -6,6 +6,8 @@ Standard library only, Python 3.8+.
     python3 deals.py --symbols RELIANCE,SBIN
     python3 deals.py --min-value 1000             # only deals above 10 crore
     python3 deals.py insider --days 30            # SEBI PIT disclosures
+    python3 deals.py --from 2026-11-12                # one past session
+    python3 deals.py --from 2026-01-01 --to 2026-12-24 --symbols KALYANKJIL
     python3 deals.py --json
 
 This replaces the US original's Congress tracker, which has no Indian
@@ -19,6 +21,12 @@ What India has instead is better for a trader, because it is daily rather than
                 weighted average price.
   block deals   Trades done in the block window, minimum 10 crore, same
                 disclosure.
+
+With no --from, this reads the latest session only, which is what bulk.csv and
+block.csv carry. --from and --to read history instead, and that path has a trap
+documented above DEALS_HISTORY in nsedata.py: asked for JSON the exchange caps
+the answer at 70 rows sorted by symbol and says nothing, so a busy day loses
+everything late in the alphabet. History here goes through CSV for that reason.
   PIT           Disclosures under SEBI's Prohibition of Insider Trading
                 regulations: promoters, directors and designated employees must
                 report their own dealings within two trading days.
@@ -52,6 +60,16 @@ DealError = nsedata.DataError
 PIT = "/api/corporates-pit?index=equities&from_date=%s&to_date=%s"
 
 
+def _day(text, flag):
+    """yyyy-mm-dd or dd-mm-yyyy -> date."""
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d-%b-%Y"):
+        try:
+            return datetime.datetime.strptime(str(text).strip(), fmt).date()
+        except ValueError:
+            continue
+    raise DealError("%s wants a date like 2026-11-12, not %r" % (flag, text))
+
+
 def parse_deals(text, kind):
     """bulk.csv or block.csv -> normalised deals."""
     out = []
@@ -61,7 +79,16 @@ def parse_deals(text, kind):
             continue
         qty = nsedata.num(r.get("Quantity Traded"))
         px = nsedata.num(r.get("Trade Price / Wght. Avg. Price") or r.get("Trade Price"))
-        side = (r.get("Buy/Sell") or "").strip().upper()
+        # The latest-session file calls this column "Buy/Sell"; the history CSV
+        # calls it "Buy / Sell". Reading only the first spelling left side empty,
+        # and the old "B means buy, anything else means sell" fallback then turned
+        # every history row, buys included, into a SELL. An unrecognised side is
+        # now None rather than a confident wrong answer.
+        side = ""
+        for header in ("Buy/Sell", "Buy / Sell", "Buy / Sell ", "BuySell"):
+            if (r.get(header) or "").strip():
+                side = r[header].strip().upper()
+                break
         when = None
         for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d"):
             try:
@@ -72,7 +99,8 @@ def parse_deals(text, kind):
         out.append({"date": when.isoformat() if when else None, "symbol": sym,
                     "name": " ".join((r.get("Security Name") or "").split()),
                     "client": " ".join((r.get("Client Name") or "").split()),
-                    "side": "BUY" if side.startswith("B") else "SELL",
+                    "side": ("BUY" if side.startswith("B")
+                             else "SELL" if side.startswith("S") else None),
                     "quantity": int(qty) if qty else None, "price": px,
                     "value_lacs": round(qty * px / 100000.0, 2) if (qty and px) else None,
                     "remarks": " ".join((r.get("Remarks") or "").split()) or None,
@@ -96,6 +124,33 @@ def fetch_deals(offline=None):
             deals += parse_deals(text, kind)
         except nsedata.DataError as e:
             print("note: %s deals unavailable (%s)" % (kind, e), file=sys.stderr)
+    return deals
+
+
+def fetch_deals_history(start, end, offline=None):
+    """Bulk and block deals over a closed date range, from the CSV path.
+
+    Not the JSON one. See the note above DEALS_HISTORY in nsedata.py: JSON caps
+    silently at 70 rows sorted by symbol, so anything late in the alphabet
+    vanishes on a busy day and the caller is told nothing.
+    """
+    deals = []
+    for kind in ("bulk", "block"):
+        try:
+            if offline:
+                fname = "%s-%s-%s.csv" % (kind, start, end)
+                p = os.path.join(offline, fname)
+                if not os.path.exists(p):
+                    p = os.path.join(offline, "%s-history.csv" % kind)
+                if not os.path.exists(p):
+                    continue
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            else:
+                text = nsedata.nse_api(nsedata.deals_history_path(kind, start, end))
+            deals += parse_deals(text, kind)
+        except nsedata.DataError as e:
+            print("note: %s deal history unavailable (%s)" % (kind, e), file=sys.stderr)
     return deals
 
 
@@ -156,10 +211,20 @@ def deal_lines(x):
 
 
 def cmd_deals(a):
-    deals = fetch_deals(a.offline)
-    if not deals:
-        print("no bulk or block deals published for the latest session.")
-        return 0
+    if a.start or a.end:
+        start = _day(a.start or a.end, "--from")
+        end = _day(a.end or a.start, "--to")
+        if end < start:
+            raise DealError("--to %s is before --from %s" % (end, start))
+        deals = fetch_deals_history(start, end, a.offline)
+        if not deals:
+            print("no bulk or block deals disclosed between %s and %s." % (start, end))
+            return 0
+    else:
+        deals = fetch_deals(a.offline)
+        if not deals:
+            print("no bulk or block deals published for the latest session.")
+            return 0
     want = set(s.strip().upper() for s in a.symbols.split(",")) if a.symbols else None
     if want:
         deals = [d for d in deals if d["symbol"] in want]
@@ -250,6 +315,10 @@ def main(argv=None):
     ap.add_argument("--symbols")
     ap.add_argument("--min-value", type=float, default=0.0, help="lakh (1000 = 10 crore)")
     ap.add_argument("--days", type=int, default=30, help="insider: how far back")
+    ap.add_argument("--from", dest="start", metavar="DATE",
+                    help="deals: first session of a historical range, e.g. 2026-11-12")
+    ap.add_argument("--to", dest="end", metavar="DATE",
+                    help="deals: last session of the range. Defaults to --from")
     ap.add_argument("--show", type=int, default=15)
     ap.add_argument("--raw", action="store_true", help="keep every print in the output file")
     ap.add_argument("--out", default="trader/deals.json")

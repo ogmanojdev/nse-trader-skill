@@ -114,3 +114,96 @@ class EndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DealHistory(unittest.TestCase):
+    """The latest-session file and the history CSV are not the same file.
+
+    bulk.csv carries one session. History comes from an API path whose JSON form
+    caps at 70 rows sorted by symbol and says nothing about it, so the fixture here
+    is the CSV form of a real day: 12 November 2026, 134 disclosed bulk deals, which
+    is 64 more than the JSON form will admit to.
+    """
+
+    def setUp(self):
+        with open(os.path.join(FIXD, "bulk-history.csv"), encoding="utf-8") as fh:
+            self.text = fh.read()
+        self.rows = deals.parse_deals(self.text, "bulk")
+
+    def test_the_fixture_still_carries_the_byte_order_mark(self):
+        # Without this the BOM test below proves nothing.
+        self.assertEqual(self.text[:1], "﻿")
+
+    def test_the_date_survives_the_byte_order_mark(self):
+        """The BOM defeats the quoting on the first field, so Date becomes
+        '\\ufeff"Date "' and every row dates to None. nsedata.rows_of strips it."""
+        self.assertTrue(self.rows)
+        self.assertTrue(all(r["date"] == "2026-11-12" for r in self.rows),
+                        "a history row lost its date to the BOM")
+
+    def test_the_spaced_side_header_is_read(self):
+        """This file says 'Buy / Sell' where bulk.csv says 'Buy/Sell'. Reading only
+        the one spelling left side empty, and the old fallback called that a SELL,
+        so every buy in a historical range was reported as a sale."""
+        sides = {r["side"] for r in self.rows}
+        self.assertEqual(sides, {"BUY", "SELL"}, "history parsed to a single side")
+
+    def test_an_unrecognised_side_is_not_quietly_a_sell(self):
+        one = deals.parse_deals(
+            '"Date ","Symbol ","Client Name ","Buy / Sell ","Quantity Traded ",'
+            '"Trade Price / Wght. Avg. Price "\n'
+            '"12-NOV-2026","X","SOMEONE","","1","2"\n', "bulk")
+        self.assertEqual(one[0]["side"], None)
+
+    def test_the_graviton_cross_reads_back_exactly_as_disclosed(self):
+        """The trade the Sixty-Two Paise article is about, and the one the JSON form
+        of this endpoint drops: the day's rows stop at JARO, and Kalyan starts with K."""
+        k = [r for r in self.rows if r["symbol"] == "KALYANKJIL"]
+        self.assertEqual(len(k), 2)
+        buy = next(r for r in k if r["side"] == "BUY")
+        sell = next(r for r in k if r["side"] == "SELL")
+        self.assertEqual(buy["quantity"], 5323230)
+        self.assertEqual(sell["quantity"], 5321168)
+        self.assertAlmostEqual(buy["price"], 702.19, places=2)
+        self.assertAlmostEqual(sell["price"], 702.81, places=2)
+        self.assertAlmostEqual(sell["price"] - buy["price"], 0.62, places=2)
+        self.assertIn("GRAVITON", buy["client"])
+
+    def test_symbols_after_jaro_are_present_at_all(self):
+        """The point of the CSV form. If this drops below about 70 the JSON cap has
+        crept back in."""
+        self.assertGreater(len(self.rows), 70)
+        late = [r for r in self.rows if r["symbol"] > "JARO"]
+        self.assertTrue(late, "nothing after JARO: the 70 row cap is back")
+
+    def test_history_loads_through_the_offline_path(self):
+        got = deals.fetch_deals_history("2026-11-12", "2026-11-12", FIXD)
+        self.assertTrue(got)
+        self.assertTrue(any(r["symbol"] == "KALYANKJIL" for r in got))
+
+
+class HistoryPath(unittest.TestCase):
+    def test_it_asks_for_csv_and_never_json(self):
+        import datetime
+        p = deals.nsedata.deals_history_path("bulk", datetime.date(2026, 11, 12),
+                                             datetime.date(2026, 11, 12))
+        self.assertIn("csv=true", p)
+        self.assertIn("optionType=bulk_deals", p)
+        self.assertIn("from=12-11-2026", p)
+        self.assertIn("to=12-11-2026", p)
+
+    def test_it_takes_a_string_already_in_the_exchange_format(self):
+        p = deals.nsedata.deals_history_path("block", "01-11-2026", "30-11-2026")
+        self.assertIn("optionType=block_deals", p)
+        self.assertIn("from=01-11-2026&to=30-11-2026", p)
+
+    def test_it_refuses_a_kind_the_exchange_does_not_publish(self):
+        with self.assertRaises(deals.nsedata.DataError):
+            deals.nsedata.deals_history_path("short", "01-11-2026", "01-11-2026")
+
+    def test_a_backwards_range_is_refused_before_the_network(self):
+        a = type("A", (), {"start": "2026-11-12", "end": "2026-11-01", "offline": FIXD,
+                           "symbols": None, "min_value": 0.0, "show": 5, "raw": False,
+                           "out": "x.json", "no_write": True, "json": False})()
+        with self.assertRaises(deals.DealError):
+            deals.cmd_deals(a)
