@@ -120,3 +120,76 @@ class Money(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgainstTheBrokersContractNote(unittest.TestCase):
+    """Measured against Zerodha's own virtual contract note on 2026-12-25.
+
+    charges.py's docstring says to verify it against a real contract note before
+    trusting a number to the rupee. Kite CLI shipped `kite margins charges`, which
+    returns exactly that, so this is the verification. The order is the real
+    Graviton cross in KALYANKJIL on 12 November 2026: 53,23,230 bought at 702.19
+    against 53,21,168 sold at 702.81, which is 748 crore of turnover.
+
+    The figures below are what the broker returned, kept to the decimals it gave.
+    Two defects in this model turned up and are fixed: no delivery STT on the
+    unsquared residual, and stamp duty not rounded to the rupee.
+    """
+
+    BUY_QTY, BUY_PX = 5323230, Decimal("702.19")
+    SELL_QTY, SELL_PX = 5321168, Decimal("702.81")
+    KITE_BUY = Decimal("253430.1091696222")
+    KITE_SELL = Decimal("1074855.9602102845")
+
+    def setUp(self):
+        self.day = ch.day_cost(self.BUY_QTY, self.BUY_PX, self.SELL_QTY, self.SELL_PX)
+
+    def test_the_whole_bill_agrees_within_two_paise(self):
+        """The remainder is float64 in the broker's JSON against Decimal here, on a
+        748 crore turnover. If this ever widens, a rate moved."""
+        gap = abs(self.day["total"] - (self.KITE_BUY + self.KITE_SELL))
+        self.assertLess(gap, Decimal("0.02"), "drifted from the contract note by %s" % gap)
+
+    def test_each_leg_agrees_within_two_paise(self):
+        self.assertLess(abs(self.day["buy"]["total"] - self.KITE_BUY), Decimal("0.02"))
+        self.assertLess(abs(self.day["sell"]["total"] - self.KITE_SELL), Decimal("0.02"))
+
+    def test_the_sell_leg_carries_the_whole_stt(self):
+        # 0.025% of the sell turnover, the broker's 934942.52052
+        self.assertEqual(self.day["sell"]["stt"], Decimal("934942.52"))
+
+    def test_the_unsquared_residual_pays_delivery_stt_on_the_buy(self):
+        """2,062 shares bought and not sold are a delivery, not an intraday trade,
+        so they pay 0.1% on the buy. The broker charged 1447.91578 and this is
+        2062 * 702.19 * 0.1%, which is where the old model read zero."""
+        self.assertEqual(self.day["residual_qty"], 2062)
+        self.assertEqual(self.day["residual_stt"], Decimal("1447.92"))
+        self.assertEqual(ch.residual_stt(2062, Decimal("702.19")), Decimal("1447.92"))
+
+    def test_delivery_stt_on_a_residual_is_four_times_the_intraday_sell_rate(self):
+        # The point worth remembering: failing to square off costs more, not less.
+        intraday = ch.leg_cost("SELL", 1000, Decimal("700"))["stt"]
+        delivery = ch.residual_stt(1000, Decimal("700"))
+        self.assertEqual(delivery, intraday * 4)
+
+    def test_stamp_duty_is_rounded_to_the_nearest_rupee(self):
+        """The broker carries a flat 112138 where the exact figure is 112137.566211.
+        Stamp duty is a rupee-rounded levy, not a paisa one."""
+        buy = ch.leg_cost("BUY", self.BUY_QTY, self.BUY_PX)
+        self.assertEqual(buy["stamp"], Decimal("112138"))
+        self.assertEqual(buy["stamp"] % 1, 0)
+
+    def test_a_squared_off_day_still_agrees_with_round_trip(self):
+        # day_cost must not change the answer for the case round_trip already handled.
+        day = ch.day_cost(1000, Decimal("700"), 1000, Decimal("710"))
+        rt = ch.round_trip(Decimal("700"), Decimal("710"), 1000)
+        self.assertEqual(day["residual_qty"], 0)
+        self.assertEqual(day["residual_stt"], Decimal("0.00"))
+        self.assertEqual(day["total"], rt["total"])
+
+    def test_a_residual_short_is_reported_and_not_invented(self):
+        """Selling more than you bought goes to the exchange auction, whose cost is a
+        per-settlement penalty and not a rate. Report it, do not guess it."""
+        day = ch.day_cost(900, Decimal("700"), 1000, Decimal("700"))
+        self.assertEqual(day["residual_qty"], -100)
+        self.assertEqual(day["residual_stt"], Decimal("0.00"))
